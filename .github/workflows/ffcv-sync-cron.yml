@@ -1,11 +1,12 @@
 name: Sincronizacion Horaria FFCV y Liga Brave Sporting Saladar
 
 on:
-  schedule:
-    # Fines de semana (sábados y domingos de 07:00 a 21:00 UTC / 09:00 a 23:00 España): cada 20 min para captar actas y resultados ~1h post-partido
-    - cron: '*/20 7-21 * * 6,0'
-    # Días laborables: cada hora en punto
-    - cron: '0 * * * 1-5'
+  # Desactivado el cron programado en el repositorio raíz para evitar ejecuciones duplicadas con web-app/.github/workflows/ffcv-sync-cron.yml
+  # schedule:
+  #   # Fines de semana (sábados y domingos de 07:00 a 21:00 UTC / 09:00 a 23:00 España): cada 20 min para captar actas y resultados ~1h post-partido
+  #   - cron: '*/20 7-21 * * 6,0'
+  #   # Días laborables: cada hora en punto
+  #   - cron: '0 * * * 1-5'
   workflow_dispatch: # Permite ejecutarlo manualmente desde GitHub Actions
 
 jobs:
