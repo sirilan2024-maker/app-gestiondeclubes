@@ -30,6 +30,8 @@ jobs:
       - name: Pre-capturar datos de Liga Brave (Apuntamelo) y disparar sincronizacion
         env:
           CRON_SECRET: ${{ secrets.CRON_SECRET || '1c2116fd25f2d9b436b10705daae6f053a84dea1957d9effaee3dd5238d8c081' }}
+          APUNTAMELO_PROXY_URL: ${{ secrets.APUNTAMELO_PROXY_URL || 'https://apuntamelo-proxy.sirilan2024.workers.dev' }}
+          APUNTAMELO_PROXY_SECRET: ${{ secrets.APUNTAMELO_PROXY_SECRET || '' }}
         run: |
           set -euo pipefail
           if [ -z "${CRON_SECRET:-}" ]; then
@@ -55,10 +57,17 @@ jobs:
           pip install --quiet curl_cffi || true
 
           python3 - << 'EOF' > "$TMP_WORK_DIR/apuntamelo_payload.json"
-          import json
+          import datetime, json, os, sys, urllib.parse
+
+          proxy_base = (os.environ.get("APUNTAMELO_PROXY_URL") or "").strip()
+          proxy_secret = (os.environ.get("APUNTAMELO_PROXY_SECRET") or "").strip()
+          MAX_PAYLOAD_BYTES = 3_500_000  # Margen seguro bajo el limite de 4.5 MB de Vercel
+          RECENT_DAYS = 14
+          cutoff_date = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=RECENT_DAYS)).date()
+
           try:
               from curl_cffi import requests as creq
-              def fetch_json(url):
+              def fetch_direct(url):
                   r = creq.get(url, impersonate="chrome120", verify=False, timeout=15, headers={
                       "Accept": "application/json, text/javascript, */*; q=0.01",
                       "X-Requested-With": "XMLHttpRequest",
@@ -66,16 +75,75 @@ jobs:
                   })
                   if r.status_code == 200:
                       return r.json()
+                  print(f"[Direct] HTTP {r.status_code} para {url}", file=sys.stderr)
                   return None
           except Exception:
               import urllib.request, ssl
               ctx = ssl._create_unverified_context()
-              def fetch_json(url):
+              def fetch_direct(url):
                   req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "X-Requested-With": "XMLHttpRequest"})
                   with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
                       return json.loads(resp.read().decode("utf-8"))
 
+          def fetch_via_proxy(url):
+              if not proxy_base:
+                  return None
+              import urllib.request, ssl
+              ctx = ssl._create_unverified_context()
+              p_url = f"{proxy_base}?url={urllib.parse.quote(url, safe='')}"
+              headers = {"Accept": "application/json, text/plain, */*", "User-Agent": "Mozilla/5.0"}
+              if proxy_secret:
+                  headers["Authorization"] = f"Bearer {proxy_secret}"
+              req = urllib.request.Request(p_url, headers=headers)
+              with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
+                  if resp.status == 200:
+                      body = resp.read().decode("utf-8").strip()
+                      if body and not body.startswith("<"):
+                          return json.loads(body)
+                  print(f"[Proxy] HTTP {resp.status} o HTML para {url}", file=sys.stderr)
+              return None
+
+          def fetch_json(url):
+              try:
+                  data = fetch_direct(url)
+                  if data is not None:
+                      return data
+              except Exception as e:
+                  print(f"[Direct] Error para {url}: {e}", file=sys.stderr)
+              if proxy_base:
+                  try:
+                      data = fetch_via_proxy(url)
+                      if data is not None:
+                          return data
+                  except Exception as e:
+                      print(f"[Proxy] Error para {url}: {e}", file=sys.stderr)
+              return None
+
+          def is_recent_match(fecha_str):
+              if not fecha_str:
+                  return False
+              try:
+                  d = datetime.date.fromisoformat(str(fecha_str)[:10])
+                  return d >= cutoff_date
+              except Exception:
+                  return False
+
           cache = {}
+          approx_size = 64
+
+          def try_add(url, data):
+              global approx_size
+              if data is None:
+                  return False
+              encoded = json.dumps(data, separators=(",", ":"))
+              entry_bytes = len(url) + len(encoded) + 16
+              if approx_size + entry_bytes > MAX_PAYLOAD_BYTES:
+                  print(f"[Pre-fetch] Omitiendo {url} para no superar limite de Vercel ({approx_size} bytes)", file=sys.stderr)
+                  return False
+              cache[url] = data
+              approx_size += entry_bytes
+              return True
+
           base_urls = [
               "https://apuntamelo.com/obtenerClasificacion?id=4660",
               "https://apuntamelo.com/obtenerInfoEquipo?equipo=33431",
@@ -84,40 +152,41 @@ jobs:
               "https://apuntamelo.com/obtenerInfoEquipo?equipo=33383",
               "https://apuntamelo.com/obtenerPartidosPorJornada?organizacion=29&grupo=4623",
           ]
-          match_ids = set()
+          recent_saladar_ids = set()
+          recent_group_ids = set()
           for u in base_urls:
-              try:
-                  data = fetch_json(u)
-                  if data is not None:
-                      cache[u] = data
-                      if "obtenerPartidosPorJornada" in u and isinstance(data, list):
-                          for m in data:
-                              if m.get("Goles_A") is not None and m.get("Goles_B") is not None:
-                                  fk_a = int(m.get("FK_EquipoLiga_A") or 0)
-                                  fk_b = int(m.get("FK_EquipoLiga_B") or 0)
-                                  if fk_a in (33431, 33383) or fk_b in (33431, 33383):
-                                      match_ids.add(str(m.get("Id")))
-              except Exception:
-                  pass
+              data = fetch_json(u)
+              if try_add(u, data):
+                  if "obtenerPartidosPorJornada" in u and isinstance(data, list):
+                      for m in data:
+                          if m.get("Goles_A") is not None and m.get("Goles_B") is not None and is_recent_match(m.get("Fecha")):
+                              mid = str(m.get("Id"))
+                              recent_group_ids.add(mid)
+                              fk_a = int(m.get("FK_EquipoLiga_A") or 0)
+                              fk_b = int(m.get("FK_EquipoLiga_B") or 0)
+                              if fk_a in (33431, 33383) or fk_b in (33431, 33383):
+                                  recent_saladar_ids.add(mid)
 
-          endpoints = [
-              "obtenerInfoPartido",
+          # Primero detalles de partidos recientes del grupo (evita truncamiento regla 5 goles)
+          for mid in recent_group_ids:
+              u = f"https://apuntamelo.com/obtenerInfoPartido?id={mid}"
+              try_add(u, fetch_json(u))
+
+          # Despues detalles extra solo para partidos recientes del Saladar
+          extra_endpoints = [
               "obtenerNoticiasPartido",
               "obtenerPuntuacionesPartido",
               "obtenerGolesPartidoA",
               "obtenerGolesPartidoB"
           ]
-          for mid in match_ids:
-              for ep in endpoints:
+          for mid in recent_saladar_ids:
+              for ep in extra_endpoints:
                   u = f"https://apuntamelo.com/{ep}?id={mid}"
-                  try:
-                      data = fetch_json(u)
-                      if data is not None:
-                          cache[u] = data
-                  except Exception:
-                      pass
+                  try_add(u, fetch_json(u))
 
-          print(json.dumps({"apuntameloCache": cache}))
+          payload_str = json.dumps({"apuntameloCache": cache}, separators=(",", ":"))
+          print(f"[Pre-fetch] Claves={len(cache)}, tamano={len(payload_str)/1024:.1f} KB", file=sys.stderr)
+          print(payload_str)
           EOF
 
           echo "Enviando sincronizacion (mode=${{ inputs.mode || 'all' }})..."
@@ -139,6 +208,21 @@ jobs:
           fi
           if [ "$HTTP_STATUS" -ne 200 ]; then
             echo "::error::Error en la sincronizacion: Codigo HTTP $HTTP_STATUS"
+            cat "$TMP_WORK_DIR/response.body" || true
             exit 1
           fi
+          python3 - "$TMP_WORK_DIR/response.body" << 'EOF'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              payload = json.load(f)
+          res = payload.get("result") or {}
+          ok = payload.get("success", False)
+          failed = res.get("groupsFailed", 0)
+          print(f"Resultado cron: success={ok}, processed={res.get('groupsProcessed')}, ok={res.get('groupsSuccess')}, failed={failed}")
+          for g in res.get("groupResults") or []:
+              if g.get("error"):
+                  print(f"::error::Fallo en grupo {g.get('groupId')}: {g.get('error')}")
+          if not ok or failed > 0:
+              sys.exit(1)
+          EOF
           echo "Sincronizacion completada exitosamente."
