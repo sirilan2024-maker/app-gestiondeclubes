@@ -211,19 +211,36 @@ jobs:
             cat "$TMP_WORK_DIR/response.body" || true
             exit 1
           fi
-          python3 - "$TMP_WORK_DIR/response.body" << 'EOF'
+          python3 - "$TMP_WORK_DIR/response.body" "${{ inputs.mode || 'all' }}" << 'EOF'
           import json, sys
           with open(sys.argv[1], "r", encoding="utf-8") as f:
               payload = json.load(f)
+          mode = sys.argv[2]
           res = payload.get("result") or {}
           ok = payload.get("success", False)
           success_count = res.get("groupsSuccess", 0)
           failed = res.get("groupsFailed", 0)
-          print(f"Resultado cron: success={ok}, processed={res.get('groupsProcessed')}, ok={success_count}, failed={failed}")
+          print(f"Resultado cron (mode={mode}): success={ok}, processed={res.get('groupsProcessed')}, ok={success_count}, failed={failed}")
+          brave_groups = {"4624", "4623"}
+          ffcv_failures = []
+          brave_failures = []
           for g in res.get("groupResults") or []:
               if g.get("error"):
-                  print(f"::warning::Fallo parcial en grupo {g.get('groupId')}: {g.get('error')}")
-          if not ok or (failed > 0 and success_count == 0):
-              sys.exit(1)
+                  gid = str(g.get("groupId") or "")
+                  if gid in brave_groups:
+                      brave_failures.append((gid, g.get("error")))
+                  else:
+                      ffcv_failures.append((gid, g.get("error")))
+          for gid, err in brave_failures:
+              level = "error" if mode == "brave_only" else "warning"
+              print(f"::{level}::Liga Brave grupo {gid} (bloqueo IP EE. UU., sincronizado desde España): {err}")
+          for gid, err in ffcv_failures:
+              print(f"::error::Fallo en grupo FFCV {gid}: {err}")
+          if mode == "brave_only":
+              if not ok or failed > 0:
+                  sys.exit(1)
+          else:
+              if ffcv_failures or (failed > 0 and success_count == 0):
+                  sys.exit(1)
           EOF
           echo "Sincronizacion completada exitosamente."
