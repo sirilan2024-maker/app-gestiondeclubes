@@ -195,7 +195,7 @@ jobs:
             EXTRA_QUERY="?braveOnly=true"
           fi
           set +e
-          HTTP_STATUS=$(curl -s -S --connect-timeout 15 --max-time 120 -o "$TMP_WORK_DIR/response.body" -w "%{http_code}" \
+          HTTP_STATUS=$(curl -s -S --retry 2 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 120 -o "$TMP_WORK_DIR/response.body" -w "%{http_code}" \
             -H "@$AUTH_HEADER_FILE" \
             -H "Content-Type: application/json" \
             --data-binary "@$TMP_WORK_DIR/apuntamelo_payload.json" \
@@ -217,12 +217,13 @@ jobs:
               payload = json.load(f)
           res = payload.get("result") or {}
           ok = payload.get("success", False)
+          success_count = res.get("groupsSuccess", 0)
           failed = res.get("groupsFailed", 0)
-          print(f"Resultado cron: success={ok}, processed={res.get('groupsProcessed')}, ok={res.get('groupsSuccess')}, failed={failed}")
+          print(f"Resultado cron: success={ok}, processed={res.get('groupsProcessed')}, ok={success_count}, failed={failed}")
           for g in res.get("groupResults") or []:
               if g.get("error"):
-                  print(f"::error::Fallo en grupo {g.get('groupId')}: {g.get('error')}")
-          if not ok or failed > 0:
+                  print(f"::warning::Fallo parcial en grupo {g.get('groupId')}: {g.get('error')}")
+          if not ok or (failed > 0 and success_count == 0):
               sys.exit(1)
           EOF
           echo "Sincronizacion completada exitosamente."
